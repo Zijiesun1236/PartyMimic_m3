@@ -51,7 +51,8 @@ class DomainRandCfg:
     """(actuator ids, kp scale range, kd scale range), per joint and episode."""
     armature_range: tuple[float, float] | None = None
     damping_range: tuple[float, float] | None = None
-    """Per-joint scale of the rotor armature / passive joint damping, per episode."""
+    frictionloss_range: tuple[float, float] | None = None
+    """Per-drive scale of rotor armature, viscous damping and dry friction."""
     torsion_range: tuple[float, float] | None = None
     torsion_geoms: str = ".*_foot_.*_collision"
     torsion_eval: float = 0.01
@@ -124,10 +125,13 @@ class XiLayout:
         if c.pd_gain_scale:
             add("kp", [1.0] * J, [0.2] * J)
             add("kd", [1.0] * J, [0.5] * J)
-        if c.armature_range is not None:
-            add("armature", [sum(c.armature_range) / 2] * J, [(c.armature_range[1] - c.armature_range[0]) / 2] * J)
-        if c.damping_range is not None:
-            add("damping", [sum(c.damping_range) / 2] * J, [(c.damping_range[1] - c.damping_range[0]) / 2] * J)
+        for name in ("armature", "damping", "frictionloss"):
+            bounds = getattr(c, name + "_range")
+            if bounds is not None:
+                lo, hi = bounds
+                if not 0 < lo <= hi:
+                    raise ValueError(f"Invalid {name} scale range: {bounds}")
+                add(name, [(lo + hi) / 2] * robot.num_actions, [max((hi - lo) / 2, 1e-6)] * robot.num_actions)
         if c.torsion_range is not None:
             add("torsion", [sum(c.torsion_range) / 2], [max((c.torsion_range[1] - c.torsion_range[0]) / 2, 1e-6)])
         if s.imu is not None:
@@ -185,6 +189,8 @@ class DomainRandomizer:
             self.torsion_geoms = ent.indexing.geom_ids[sel]
         self.dof_ids = ent.indexing.joint_v_adr
         assert list(ent.joint_names) == list(robot.joint_names), "xi's per-joint slices index the entity's joints"
+        if robot.control_names:
+            self.dof_ids = self.dof_ids[[ent.joint_names.index(n) for n in robot.control_names]]
 
         # mjlab dr terms used per episode, with their resolved entity configs
         self._terms: list[tuple] = []
@@ -201,12 +207,14 @@ class DomainRandomizer:
         for act_ids, kp, kd in c.pd_gain_scale:
             cfg = SceneEntityCfg("robot", actuator_ids=list(act_ids))
             self._terms.append((dr.pd_gains, cfg, dict(kp_range=kp, kd_range=kd, operation="scale")))
-        if c.armature_range is not None:
-            cfg = SceneEntityCfg("robot", joint_names=(".*",))
-            self._terms.append((dr.joint_armature, cfg, dict(ranges=c.armature_range, operation="scale", shared_random=False)))
-        if c.damping_range is not None:
-            cfg = SceneEntityCfg("robot", joint_names=(".*",))
-            self._terms.append((dr.joint_damping, cfg, dict(ranges=c.damping_range, operation="scale", shared_random=False)))
+        self.drive_fields = []
+        for name, func in (("armature", dr.joint_armature), ("damping", dr.joint_damping),
+                           ("frictionloss", dr.joint_friction)):
+            bounds = getattr(c, name + "_range")
+            if bounds is not None:
+                cfg = SceneEntityCfg("robot", joint_names=robot.control_names or (".*",))
+                self._terms.append((func, cfg, dict(ranges=bounds, operation="scale", shared_random=False)))
+                self.drive_fields.append(name)
         fields = {"geom_friction"}
         if c.com_mass_range is None and not eval_mode:
             fields.add("body_ipos")
@@ -244,7 +252,7 @@ class DomainRandomizer:
             sim.model.body_ipos[:, self.com_body_id] = default_com + com
         if "com_mass" in self.layout.slices:
             xi[:, self.layout.slices["com_mass"]] = 1.0
-        for name in ("link_mass", "kp", "kd", "armature", "damping"):
+        for name in ("link_mass", "kp", "kd", *self.drive_fields):
             if name in self.layout.slices:
                 xi[:, self.layout.slices[name]] = 1.0
         if "solref" in self.layout.slices:
@@ -311,11 +319,11 @@ class DomainRandomizer:
                 kp[:, act.target_ids] = sim.model.actuator_gainprm[env_ids[:, None], u, 0] / gain[u, 0]
                 kd[:, act.target_ids] = sim.model.actuator_biasprm[env_ids[:, None], u, 2] / bias[u, 2]
             xi[env_ids, L.slices["kp"]], xi[env_ids, L.slices["kd"]] = kp, kd
-        if c.armature_range is not None:
-            xi[env_ids, L.slices["armature"]] = sim.model.dof_armature[env_ids[:, None], self.dof_ids] / sim.get_default_field("dof_armature")[self.dof_ids]
-        if c.damping_range is not None:
-            default = sim.get_default_field("dof_damping")[self.dof_ids]
-            xi[env_ids, L.slices["damping"]] = torch.where(default > 0, sim.model.dof_damping[env_ids[:, None], self.dof_ids] / default.clamp(min=1e-9), 1.0)
+        for name in self.drive_fields:
+            field = "dof_" + name
+            default = sim.get_default_field(field)[self.dof_ids]
+            applied = getattr(sim.model, field)[env_ids[:, None], self.dof_ids]
+            xi[env_ids, L.slices[name]] = torch.where(default > 0, applied / default.clamp(min=1e-9), 1.0)
         # sensing terms (they shape what the policy reads, so the world model and critic get them too)
         s = self.spec.sensing
         if s.imu is not None:

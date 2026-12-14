@@ -16,7 +16,11 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 ON = argparse.BooleanOptionalAction
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--robot", type=str, default="g1mj", help="robot package under partymimic/ (g1mj, rp1, g1)")
+parser.add_argument("--robot", type=str, default="g1mj", help="robot package under partymimic/ (g1mj, rp1, rp1h, g1, mini3)")
+parser.add_argument("--task", default="mimic", choices=("mimic", "walk"), help="Mini3 motion tracking or velocity-command walking")
+parser.add_argument("--walk_velocity_weight", type=float, default=0.6, help="velocity share of Mini3 walk tracking reward")
+parser.add_argument("--reference_init_steps", type=int, default=0, help="fit Mini3 mimic actor on reference motor targets before RL")
+parser.add_argument("--dr_frictionloss", default="", help="per-drive dry friction scale (Mini3 default 0.8,1.2)")
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
 parser.add_argument("--seed", type=int, default=0)
@@ -89,7 +93,7 @@ parser.add_argument("--gamma", type=float, default=0.99)
 parser.add_argument("--lam", type=float, default=0.95)
 parser.add_argument("--action_noise", type=float, default=0.0)
 parser.add_argument("--act_lag", type=str, default="1,4",
-                    help="min,max command lag in physics substeps (5 ms), drawn per control step and env in training "
+                    help="min,max command lag in physics substeps (2 ms on Mini3), drawn per control step and env in training "
                          "(0,0 = off); without it the policy amplifies the latency of a topic-based deployment stack")
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"], help="autocast dtype for MLP matmuls")
 # ---- reward and resets ----
@@ -229,6 +233,11 @@ parser.add_argument("--grip_w", type=str, default="3,1,2,0.5,1,1",
                          "(grip.GripCfg)")
 parser.add_argument("--grip_est", type=float, default=1.0, help="--grip: weight of the load estimator's regression loss")
 args = parser.parse_args()
+MINI3 = args.robot == "mini3"
+if MINI3 or args.task == "walk":
+    from partymimic.mini3.config import configure_robot, configure_training
+
+    args = configure_training(parser, args)
 if args.kp_skip is None:
     args.kp_skip = args.interface == "sparse5"
 if args.kp_aux is None:
@@ -242,7 +251,7 @@ import torch.nn as nn
 
 from partymimic.buffer import ReplayBuffer
 from partymimic.dr import XiLayout
-from partymimic.env import PHYSICS_DT, TrackingSim, make_sim
+from partymimic.env import TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import MDP, RewardCfg, inv_dim, unflatten_state
 from partymimic.motion import CONTROL_DT, MotionLib
@@ -278,9 +287,24 @@ ldev = "cuda:1" if args.pipeline else dev  # the policy learner's GPU
 if args.dr_torsion == "auto":
     args.dr_torsion = "0.002,0.02" if args.robot.startswith("rp1") else ""
 os.makedirs(args.log_dir, exist_ok=True)
+robot = get_robot(args.robot, args.task)
+sim_type = TrackingSim
+if MINI3:
+    from partymimic.mini3.actor import Mini3Policy, fit_reference
+    from partymimic.mini3.motions import GMR_JOINT_NAMES
+    from partymimic.mini3.tasks import Mini3Sim, make_mdp
+
+    robot = configure_robot(robot, vars(args))
+    sim_type = Mini3Sim
+    args.control_names = list(robot.control_names)
+    args.control_default = [robot.default_joint_pos[n] for n in robot.control_names]
+    args.control_scale = robot.action_scale_list()
+    args.physics_dt = CONTROL_DT / robot.env.decimation
+    args.motion_dir = args.motion_dir or robot.motion_dir
+    print(f"Mini3 {args.task}: {args.motion_dir}, {args.physics_dt:g}s x {robot.env.decimation}, "
+          f"motor delay {args.act_lag} ticks, {robot.num_actions} motors, {robot.num_joints} hinges")
 json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
 
-robot = get_robot(args.robot)
 if args.wrist_payload > 0:
     robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, wrist_payload=args.wrist_payload,
                                                               payload_p0=args.payload_p0))
@@ -291,10 +315,10 @@ if args.dr_kp:
     _dr["pd_gain_scale"] = ((tuple(range(_groups)), _rng(args.dr_kp), _rng(args.dr_kd or args.dr_kp)),)
 if args.dr_solref:
     _dr.update(solref_geoms=".*_collision", solref_timeconst=_rng(args.dr_solref), solref_dampratio=_rng(args.dr_dampratio))
-if args.dr_armature:
-    _dr["armature_range"] = _rng(args.dr_armature)
-if args.dr_damping:
-    _dr["damping_range"] = _rng(args.dr_damping)
+if not MINI3:  # Mini3 shares these overrides with evaluation in configure_robot().
+    for key in ("armature", "damping", "frictionloss"):
+        if bounds := getattr(args, "dr_" + key):
+            _dr[key + "_range"] = _rng(bounds)
 if args.dr_torsion:
     _dr["torsion_range"] = _rng(args.dr_torsion)
 if _dr:
@@ -306,19 +330,24 @@ if args.terrain and not os.path.exists(os.path.join(args.motion_dir or robot.mot
 
     print("terrain_infer:", json.dumps(build_terrain(args.motion_dir or robot.motion_dir, args.robot)), flush=True)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
+if MINI3 and int(motion.clip_len.min()) <= args.horizon:
+    parser.error("Each Mini3 clip must be longer than --horizon at 50 Hz")
 motion.set_interface(args.interface, robot.tracked_bodies, args.obs_err)
 if args.terrain:
     print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
 _rc, _s = RewardCfg(), args.std_scale
-mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
-          RewardCfg(body_pos_std=_rc.body_pos_std * _s, body_ori_std=_rc.body_ori_std * _s,
+reward_cfg = RewardCfg(body_pos_std=_rc.body_pos_std * _s, body_ori_std=_rc.body_ori_std * _s,
                     root_pos_std=_rc.root_pos_std * _s, root_ori_std=_rc.root_ori_std * _s,
                     w_wrist=args.wrist_kernel,
                     wrist_std=args.wrist_std or _rc.body_pos_std * _s * args.wrist_std_mult,
                     wrist_frame=args.wrist_frame, w_wrist_ori=args.wrist_ori_kernel, wrist_ori_std=args.wrist_ori_std,
-                    w_rate_ref=-args.rate_ref, w_foot=args.foot_stance, contact_floor=args.contact_floor))
+                    w_rate_ref=-args.rate_ref, w_foot=args.foot_stance, contact_floor=args.contact_floor)
+if MINI3:
+    mdp = make_mdp(kin, motion, robot, layout, reward_cfg)
+else:
+    mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing, reward_cfg)
 if GRIP:
     _wb = [next(n for n in robot.tracked_bodies if "_wrist_" in n and n.startswith(s)) for s in ("left", "right")]
     GRIP_OFF = grip.capsule_offsets(robot.mjcf_path, _wb).to(dev)
@@ -327,7 +356,7 @@ if GRIP:
     grip.prepare(motion, mdp.wrists, GRIP_OFF)
     print(f"--grip: {int(motion.grip_elig.sum())} of {motion.num_frames} frames can start a hold "
           f"({int(motion.grip_ok.sum())} in a holding pose)", flush=True)
-pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
+pipe = ObsPipeline(robot, mdp, layout, dev, CONTROL_DT / robot.env.decimation)
 # every update and the collection step run as CUDA graphs: the sensing chain must be stateless
 assert not pipe.stateful, f"{args.robot}: stateful sensing (filters, delays) is not supported"
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
@@ -340,9 +369,16 @@ rotations.ELEMENTWISE = True
 
 ACT_LAG = widths(args.act_lag)
 wm = WorldModel(J, layout.dim, use_prev_action=robot.has_action_delay or ACT_LAG[1] > 0, hidden=widths(args.wm_hidden),
-                structured=args.wm_structured, dt=CONTROL_DT).to(dev)  # fmt: skip
-pi = Policy(mdp.obs_dim, GOAL_DIM, J, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),
-            **policy_kwargs(vars(args), robot)).to(dev)
+                structured=args.wm_structured, dt=CONTROL_DT, num_actions=robot.num_actions,
+                decimation=robot.env.decimation).to(dev)
+if MINI3:
+    pi = Mini3Policy(args.task, GMR_JOINT_NAMES).to(dev)
+    if args.reference_init_steps and not (args.resume or args.init):
+        rms = fit_reference(pi, mdp, torch.tensor(robot.action_scale_list(), device=dev), args.reference_init_steps)
+        print(f"Mini3 reference initialization: {args.reference_init_steps} steps, last batch action RMS error {rms:.4f}")
+else:
+    pi = Policy(mdp.obs_dim, GOAL_DIM, J, hist=Hh, enc_hidden=widths(args.enc_hidden), dec_hidden=widths(args.dec_hidden),
+                **policy_kwargs(vars(args), robot)).to(dev)
 Q0 = torch.tensor(robot.default_joint_pos_list(), device=dev)
 
 
@@ -394,7 +430,8 @@ if args.wm_opt == "muon":
 else:
     opt_wm = torch.optim.Adam(wm.parameters(), **adam_kw(dev))
 if args.pi_opt == "muon":
-    opt_pi = MuonAdam(pi_l, [pi_l.enc, pi_l.dec], lr=args.lr, betas=(args.pi_beta1, 0.95), fused=True, capturable=True,
+    actor_mlps = [pi_l.actor.net] if MINI3 else [pi_l.enc, pi_l.dec]
+    opt_pi = MuonAdam(pi_l, actor_mlps, lr=args.lr, betas=(args.pi_beta1, 0.95), fused=True, capturable=True,
                       io=args.pi_muon_io, weight_decay=args.muon_wd)
 else:
     opt_pi = torch.optim.Adam(pi_l.parameters(), betas=(args.pi_beta1, 0.95), **adam_kw(ldev))
@@ -491,11 +528,11 @@ def grip_surgery(ck: dict) -> dict:
 
 INIT_BINS = None  # --resume: reset-sampler statistics, copied into the simulator once it exists
 RESUME_CTRL = None  # --resume: the control state of last.pt, applied once the objects exist
-DR_SLICES = ("solref", "kp", "kd", "armature", "damping", "torsion")
+DR_SLICES = ("solref", "kp", "kd", "armature", "damping", "frictionloss", "torsion")
 
 
 _DR_ARG = {"solref": "dr_solref", "kp": "dr_kp", "kd": "dr_kp", "armature": "dr_armature", "damping": "dr_damping",
-           "torsion": "dr_torsion"}
+           "frictionloss": "dr_frictionloss", "torsion": "dr_torsion"}
 
 
 def dr_surgery(ck: dict) -> dict:
@@ -512,11 +549,18 @@ def dr_surgery(ck: dict) -> dict:
                                      torch.arange(p + layout.dim, dim))).to(dev)
     ck = dict(ck)
     ck["wm"] = _widen(ck["wm"], wm.state_dict(), "net.0", "in_norm",
-                      keep(inv_dim(J) + J * (2 if wm.use_prev_action else 1), wm.in_dim))
+                      keep(inv_dim(J) + robot.num_actions * (2 if wm.use_prev_action else 1), wm.in_dim))
     ck["critic"] = _widen(ck["critic"], critic.state_dict(), "net.0", "norm",
                           keep(inv_dim(J) + J + len(kin.tracked_idx) * 3 + 3 + 6, CRITIC_IN))
     print(f"--init --dr: widened the world model and critic (+{int(fresh.sum())} sim context {new})", flush=True)
     return ck
+
+
+def check_checkpoint(ck, path):
+    saved = ck.get("args", {})
+    check_pruned(saved, what=path)
+    if MINI3 and (saved.get("task") != args.task or tuple(saved.get("control_names", ())) != robot.control_names):
+        raise ValueError(f"{path} has a different Mini3 task or motor order")
 
 
 if args.resume:
@@ -524,7 +568,7 @@ if args.resume:
     # live policy comes from "pi_live" and the average from "pi_avg"
     ck = torch.load(args.resume, map_location=dev, weights_only=False)
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
-    check_pruned(ck.get("args", {}), what=args.resume)
+    check_checkpoint(ck, args.resume)
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     pi_l.load_state_dict(ck.get("pi_live", ck["pi"]))
     load_opt_states(ck)
@@ -546,7 +590,7 @@ if args.resume:
 elif args.init:
     ck = torch.load(args.init, map_location=dev, weights_only=False)
     assert "critic" in ck, f"--init {args.init}: no critic (use last.pt)"
-    check_pruned(ck.get("args", {}), what=args.init)
+    check_checkpoint(ck, args.init)
     _grip_new = GRIP and not ck.get("args", {}).get("grip", False)
     _dr_new = any(n in layout.slices and not ck.get("args", {}).get(_DR_ARG[n]) for n in DR_SLICES)
     assert not (_grip_new and _dr_new), (
@@ -585,7 +629,7 @@ def _wm_rollout(s, a, a_prev, xi):
 
 _FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
 FEET = [robot.tracked_bodies.index(b) for b in _FEET] if all(b in robot.tracked_bodies for b in _FEET) else []
-mdp.feet = FEET
+mdp.feet = torch.tensor(FEET, dtype=torch.long, device=dev)
 mdp.alpha = torch.tensor(robot.action_scale_list(), device=dev)
 mdp.legs = [j for j, n in enumerate(robot.joint_names) if any(k in n for k in ("_hip_", "_knee_", "_ankle_"))]
 assert args.contact_reward == 0 or FEET, "--contact_reward needs foot bodies (g1)"
@@ -601,21 +645,27 @@ def _wm_err(S_hat, s1, mask):
     return (e * mask).sum() / s1.shape[0], e[:, -1]
 
 
-def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g, z):
+def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g, z, sensor_state):
     a = pi(o_hist, g, z)
     S1 = wm.step(S, a, a_prev, xi_n)
-    f1 = f + 1
-    o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
+    # With a very short clip, all sampled replay starts can be in the
+    # last H frames. Hold that clip's last reference for the remaining ticks.
+    f1 = torch.minimum(f + 1, motion.clip_end[motion.clip_id[f]])
+    if MINI3:
+        imu, sensor_state = mdp.imagined_imu(S, S1, sensor_state)
+        o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1, imu))
+    else:
+        o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
-    return S1, a, o_hist, f1
+    return S1, a, o_hist, f1, sensor_state
 
 
 def _imag_goals(f):
     """Goals of the reference frames f .. f + H (they do not depend on the imagined states) and the policy's motion
     latents of the first H, each as one batched pass (None with --ref_enc xattn, whose latent depends on the state)."""
-    fs = (f.unsqueeze(0) + torch.arange(HZ + 1, device=f.device).unsqueeze(1)).flatten()
+    fs = torch.cat((f[:, None], motion.future_frames(f, HZ)), 1).T.flatten()
     G = motion.goal(fs, K).view(HZ + 1, f.shape[0], -1)
-    if args.ref_enc != "mlp":
+    if MINI3 or args.ref_enc != "mlp":
         return G, [None] * HZ
     return G, pi.encode(G[:HZ].flatten(0, 1)).view(HZ, f.shape[0], -1)
 
@@ -799,9 +849,8 @@ def sample_valid_starts(B: int):
 def ema_update():
     """The EMA step of ``AveragedModel.update_parameters`` (same lerp) without its host-side first-call test; the
     host-side counter n_averaged is advanced by the training loop."""
-    avg = list(pi_avg.module.parameters()) + list(pi_avg.module.buffers())
-    live = [t.detach() for t in list(pi.parameters()) + list(pi.buffers())]
-    assert all(t.is_floating_point() for t in avg)
+    avg = list(pi_avg.module.parameters()) + [b for b in pi_avg.module.buffers() if b.is_floating_point()]
+    live = [t.detach() for t in list(pi.parameters()) + list(pi.buffers()) if t.is_floating_point()]
     torch._foreach_lerp_(avg, live, 1 - args.pi_ema)
 
 
@@ -942,9 +991,13 @@ def policy_step():
     S = unflatten_state(s["s"])
     xi, f, a_prev = s["xi"], s["f"], s["a_prev"]
     xi_n = normalize_xi(xi)
-    with torch.no_grad():
-        o_hist = mdp.obs(unflatten_state(h["s"]), h["a_prev"], h["xi"], h["f"])
-    o_hist = mdp.add_noise(o_hist)
+    sensor_state = s.get("obs_state")
+    if MINI3:
+        o_hist = h["o"]
+    else:
+        with torch.no_grad():
+            o_hist = mdp.obs(unflatten_state(h["s"]), h["a_prev"], h["xi"], h["f"])
+        o_hist = mdp.add_noise(o_hist)
     o_hist0 = o_hist
     set_requires_grad(wm, False)
     set_requires_grad(critic, False)
@@ -961,7 +1014,8 @@ def policy_step():
         if GRIP:
             xi_n = normalize_xi(grip_xi(xi, gst, gzh, gvz))
             XNs.append(xi_n)
-        S, a_prev, o_hist, f = imag_step(S, o_hist, a_prev, f, xi, xi_n, G_all[t], Z_all[t])
+        S, a_prev, o_hist, f, sensor_state = imag_step(
+            S, o_hist, a_prev, f, xi, xi_n, G_all[t], Z_all[t], sensor_state)
         if GRIP:
             gst, gc, gzh, gvz, rg = grip_imag(gst, gc, S)
             RG.append(rg)
@@ -1101,7 +1155,7 @@ sim_cfg = make_sim(robot)
 # the simulator wrapper calls these once per control step in eager mode otherwise (FK + rotations: thousands of kernels)
 mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
 motion.goal = torch.compile(motion.goal)
-env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
+env = sim_type(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
                   div_k=args.div_k, div_tau=args.div_tau)
 env.set_act_lag(*ACT_LAG)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
@@ -1114,7 +1168,7 @@ if PROFILE:
             t0 = time.perf_counter()
         env.scene.write_data_to_sim()
         env.sim.step()
-        env.scene.update(1.0 / 200)
+        env.scene.update(env.physics_dt)
     torch.cuda.synchronize()
     print(f"profile: physics substep {1000 * (time.perf_counter() - t0) / 200:.2f} ms for {args.num_envs} worlds "
           f"(write_data_to_sim + sim.step + scene.update)", flush=True)
@@ -1138,7 +1192,10 @@ if args.reset_alloc != "none" or args.start_alloc != "none":
           f"{args.start_alloc}; best prior: " + "; ".join(ALLOC.unit_names[u] for u in top), flush=True)  # fmt: skip
     if RESUME_CTRL is not None and "alloc" in RESUME_CTRL:
         ALLOC.load_state_dict(RESUME_CTRL["alloc"])
-buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim)
+replay_options = dict(num_actions=robot.num_actions)
+if MINI3:
+    replay_options.update(obs_dim=mdp.obs_dim, obs_state_dim=7)  # previous IMU + episode delay
+buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim, **replay_options)
 obs_hist = torch.zeros(args.num_envs, Hh, mdp.obs_dim, device=dev)
 
 
@@ -1154,10 +1211,15 @@ def _collect_core():
     oh = CG["obs_hist"]
     oh_new = torch.where(fresh[:, None, None], o.unsqueeze(1).expand_as(oh), torch.cat((oh[:, 1:], o.unsqueeze(1)), 1))
     g = motion.goal(env.f, K)
-    pi.obs_norm.update(o)
-    pi.goal_norm.update(g)
+    if not MINI3:
+        pi.obs_norm.update(o)
+        pi.goal_norm.update(g)
     a = pi(oh_new, g)
-    a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
+    a = a + args.action_noise * torch.randn_like(a)
+    if not MINI3:
+        a = a.clamp(-20, 20)
+    elif args.task == "walk":
+        a = a.clamp(-100, 100)
     out = env.step_core(a)
     buffer.add_device(out)
     S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
@@ -1354,7 +1416,7 @@ def learner_namespace():
     for k in ("reward", "termination", "obs"):
         mdp_l.__dict__.pop(k, None)
     mdp_l.kin, mdp_l.motion = kin_l, motion_l
-    buffer_l = ReplayBuffer(args.buffer_steps, args.num_envs, ldev, J, layout.dim)
+    buffer_l = ReplayBuffer(args.buffer_steps, args.num_envs, ldev, J, layout.dim, **replay_options)
     buffer_l.use_device_ptr(device_size=True)
     L = dict(globals())
     L.update(pi=pi_l, Q0=Q0.to(ldev), wm=copy.deepcopy(wm).to(ldev), buffer=buffer_l, motion=motion_l, mdp=mdp_l, kin=kin_l,
@@ -1448,7 +1510,7 @@ if args.pipeline:
     PIPE.sync_actor(args.warmup_steps)
 log_path = os.path.join(args.log_dir, "train_log.csv")
 log_f = open(log_path, "a")
-if start_it == 0:
+if log_f.tell() == 0:
     log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr"
                 ",pi_lr,pi_mult,nonfinite" + (",wm_skip,v_skip" if args.wm_guard > 0 or args.v_guard > 0 else "")
                 + (",v_sat" if args.v_clip > 0 else "")

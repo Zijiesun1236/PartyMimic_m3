@@ -13,7 +13,7 @@ from . import terrain
 from .robot import RobotSpec
 
 _FLIP_TYPES = ("roll", "yaw")
-_PER_JOINT = ("kp", "kd", "armature", "damping")  # per-joint scales: the partner's value, no sign
+_PER_JOINT = ("kp", "kd", "armature", "damping", "frictionloss")  # scale factors have no sign
 
 
 class Mirror:

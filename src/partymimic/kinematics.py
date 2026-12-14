@@ -19,6 +19,7 @@ class Kinematics:
     def __init__(self, robot: RobotSpec, device: str):
         m = mujoco.MjModel.from_xml_path(robot.mjcf_path)
         self.device = device
+        self.complete_joints = robot.complete_joints
         tracked = robot.tracked_bodies
         jname_to_idx = {n: i for i, n in enumerate(robot.joint_names)}
         # moving bodies in tree order (mujoco orders parents before children)
@@ -56,7 +57,10 @@ class Kinematics:
         for j in range(m.njnt):
             n = m.joint(j).name
             if n in jname_to_idx:
-                lo[jname_to_idx[n]], hi[jname_to_idx[n]] = m.jnt_range[j]
+                # A passive output may be bounded only by the closed linkage.
+                # An unlimited MuJoCo hinge reports [0, 0] in jnt_range.
+                bounds = m.jnt_range[j] if m.jnt_limited[j] else (-np.pi, np.pi)
+                lo[jname_to_idx[n]], hi[jname_to_idx[n]] = bounds
         self.q_lo = torch.tensor(lo, dtype=torch.float32, device=device)
         self.q_hi = torch.tensor(hi, dtype=torch.float32, device=device)
 

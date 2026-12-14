@@ -21,7 +21,7 @@ from . import grip, terrain
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, MotionLib
-from .robot import RobotSpec
+from .robot import RobotSpec, TrackingEnvCfg
 from .rotations import mat_to_quat, quat_to_mat, so3_exp
 from .sensing import ObsPipeline
 
@@ -56,7 +56,7 @@ def _sim_reset(self, env_ids=None) -> None:  # mjlab Simulation.reset without ho
 
 EntityData.clear_state, Simulation.reset = _clear_state, _sim_reset
 
-DECIMATION = 4  # 4 physics substeps of 5 ms per 50 Hz control step
+DECIMATION = TrackingEnvCfg.decimation
 PHYSICS_DT = CONTROL_DT / DECIMATION
 
 
@@ -75,7 +75,7 @@ def make_sim(robot: RobotSpec) -> SimulationCfg:
         njmax=robot.njmax,
         nconmax=robot.nconmax,
         mujoco=MujocoCfg(
-            timestep=PHYSICS_DT,
+            timestep=CONTROL_DT / robot.env.decimation,
             integrator="implicitfast",
             cone="pyramidal",
             solver="newton",
@@ -106,13 +106,17 @@ class TrackingSim:
     """Batched motion-tracking simulator for the robot of ``robot``."""
 
     def __init__(self, sim_cfg: SimulationCfg, num_envs: int, robot: RobotSpec, motion: MotionLib, mdp: MDP,
-                 device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
+                 device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int | None = None,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, div_k: int = 0,
                  div_tau: float = 0.5):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
         self.device = device
+        self.decimation = robot.env.decimation
+        self.physics_dt = CONTROL_DT / self.decimation
+        if abs(sim_cfg.mujoco.timestep - self.physics_dt) > 1e-10:
+            raise ValueError("The physics timestep and decimation must give a 50 Hz policy")
         self.scene = Scene(make_scene_cfg(robot, num_envs), device=device)
         self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
         self.scene.initialize(mj_model=self.sim.mj_model, model=self.sim.model, data=self.sim.data)
@@ -124,7 +128,7 @@ class TrackingSim:
         self.motion, self.mdp, self.gamma = motion, mdp, gamma
         self.eval_mode = eval_mode
         self.randomize = (not eval_mode) if randomize is None else randomize
-        self.max_episode_steps = max_episode_steps if not eval_mode else 10**9
+        self.max_episode_steps = (max_episode_steps or robot.env.max_episode_steps) if not eval_mode else 10**9
         self.reset_noise = reset_noise and not eval_mode
         dev = self.device
         self.default_q = self.robot.data.default_joint_pos[0].clone()
@@ -151,7 +155,7 @@ class TrackingSim:
             self.grip = grip.GripSim(self, wb, grip.capsule_offsets(robot.mjcf_path, wb), train=self.randomize)
 
         # ---- sensing (stateful signal chain only if the robot defines one) ----
-        self.pipe = ObsPipeline(robot, mdp, self.layout, dev, PHYSICS_DT)
+        self.pipe = ObsPipeline(robot, mdp, self.layout, dev, self.physics_dt)
         self.obs_fresh = torch.ones(self.N, dtype=torch.bool, device=dev)
         self._obs = self._obs_state = None
         if robot.sensing.imu is not None:
@@ -166,7 +170,7 @@ class TrackingSim:
         # ---- episode bookkeeping ----
         self.f = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.ep_step = torch.zeros(self.N, dtype=torch.long, device=dev)
-        self.a_prev = torch.zeros(self.N, self.J, device=dev)
+        self.a_prev = torch.zeros(self.N, robot.num_actions, device=dev)
         self.lag_lo = self.lag_hi = 0
         self.prev_target = torch.zeros(self.N, self.J, device=dev)
         self.start_bin = torch.zeros(self.N, dtype=torch.long, device=dev)
@@ -246,6 +250,12 @@ class TrackingSim:
         # a clip's last bin can hold only its last frame (start == clip_end)
         return torch.minimum(f, clip_end - 1), bins
 
+    def reset_joints(self, q, qd):
+        return torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi), qd
+
+    def reset_state(self, frames):
+        return tuple(x.clone() for x in self.motion.ref_state(frames))
+
     def reset(self, env_ids: torch.Tensor, frames: torch.Tensor | None = None):
         if len(env_ids) == 0:
             return
@@ -259,7 +269,7 @@ class TrackingSim:
         else:
             bins = self.motion.frame_bin[frames]
         m, c = self.motion, self.spec.dr
-        p, R, v, w, q, qd = (x.clone() for x in m.ref_state(frames))
+        p, R, v, w, q, qd = self.reset_state(frames)
         if self.reset_noise:
             u = lambda half: torch.stack([torch.empty(n, device=dev).uniform_(-h, h) for h in half], -1)  # noqa: E731
             p = p + u(c.reset_pos)
@@ -269,7 +279,7 @@ class TrackingSim:
             q = q + torch.empty_like(q).uniform_(-c.reset_joint_pos, c.reset_joint_pos)
             if c.reset_joint_vel > 0:
                 qd = qd + torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel)
-        q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
+        q, qd = self.reset_joints(q, qd)
         # mjlab's reset clears solver warm-start data and actuator targets, so it runs before the writes
         self.sim.reset(env_ids)
         self.scene.reset(env_ids)
@@ -319,7 +329,7 @@ class TrackingSim:
             bins = m.frame_bin[frames]
             if self.grip is not None:
                 self.grip.seeded.zero_()
-        p, R, v, w, q, qd = (x.clone() for x in m.ref_state(frames))
+        p, R, v, w, q, qd = self.reset_state(frames)
         if self.reset_noise:
             u = lambda half: torch.stack([torch.empty(N, device=dev).uniform_(-h, h) for h in half], -1)  # noqa: E731
             p = p + u(c.reset_pos)
@@ -329,7 +339,7 @@ class TrackingSim:
             q = q + torch.empty_like(q).uniform_(-c.reset_joint_pos, c.reset_joint_pos)
             if c.reset_joint_vel > 0:
                 qd = qd + torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel)
-        q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
+        q, qd = self.reset_joints(q, qd)
         # Simulation.reset (solver warm start, controls, ...) of the masked worlds, before the writes
         sim = self.sim
         sim._reset_mask.copy_(d)
@@ -454,8 +464,14 @@ class TrackingSim:
         """Command lag of lo..hi physics substeps, drawn per control step and env (training randomization only): the
         previous joint target holds for that many substeps of the step. The first step of an episode is not delayed,
         as its a_prev (zero) does not describe the reset target."""
-        assert 0 <= lo <= hi <= DECIMATION, (lo, hi)
+        assert 0 <= lo <= hi <= self.decimation, (lo, hi)
         self.lag_lo, self.lag_hi = lo, hi
+
+    def position_target(self, a, xi):
+        return self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a
+
+    def record_substep(self, k: int):
+        """Optional feedback sampled at physics rate by the robot's sensors."""
 
     def step(self, a: torch.Tensor) -> dict:
         out = self.step_core(a)
@@ -477,25 +493,26 @@ class TrackingSim:
         xi = self.xi.clone()
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
-        target = self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a
+        target = self.position_target(a, xi)
         lagged = self.randomize and self.lag_hi > 0
         if lagged:
             lag = torch.randint(self.lag_lo, self.lag_hi + 1, (self.N,), device=self.device)
             lag = torch.where(ep_step == 0, 0, lag).unsqueeze(-1)
         else:
             self.robot.set_joint_position_target(target)
-        for k in range(DECIMATION):
+        for k in range(self.decimation):
             if lagged:
                 self.robot.set_joint_position_target(torch.where(k < lag, self.prev_target, target))
             self.scene.write_data_to_sim()
             if self.grip is not None:
-                self.grip.substep(PHYSICS_DT)
+                self.grip.substep(self.physics_dt)
             self.sim.step()
-            self.scene.update(PHYSICS_DT)
+            self.scene.update(self.physics_dt)
+            self.record_substep(k)
             if self.pipe.stateful:
                 gyro, accel = self._imu_site() if self.spec.sensing.imu is not None else (None, None)
                 self._obs_state = self.pipe.filter_update(self._obs_state, self.robot.data.joint_vel, gyro, accel, self.xi,
-                                                          PHYSICS_DT, noise=self.randomize)  # fmt: skip
+                                                          self.physics_dt, noise=self.randomize)  # fmt: skip
         if lagged:
             self.prev_target.copy_(target)
         S1 = self.state()
@@ -520,6 +537,8 @@ class TrackingSim:
         }  # fmt: skip
         if self.pipe.stateful:
             out["o"], out["obs_state"] = o, self.pipe.pack(o_state)
+        elif o_state is not None and o is not None:
+            out["o"], out["obs_state"] = o, o_state
         if self.grip is not None:
             out["r_grip"] = torch.where(bad, 0.0, r_grip)
             self.grip.control(f1, ep_step + 1)

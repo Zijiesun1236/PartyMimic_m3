@@ -7,12 +7,13 @@ import torch
 from .mdp import state_dim
 
 
-def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: int | None = None) -> dict:
+def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: int | None = None,
+           num_actions: int | None = None) -> dict:
     out = {
         "s": (state_dim(num_j), torch.float32),
         "s1": (state_dim(num_j), torch.float32),
-        "a": (num_j, torch.float32),
-        "a_prev": (num_j, torch.float32),
+        "a": (num_actions or num_j, torch.float32),
+        "a_prev": (num_actions or num_j, torch.float32),
         "xi": (xi_dim, torch.float32),
         "r": ((), torch.float32),
         "f": ((), torch.long),
@@ -32,9 +33,9 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
 
 class ReplayBuffer:
     def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int, obs_dim: int | None = None,
-                 obs_state_dim: int | None = None):  # fmt: skip
+                 obs_state_dim: int | None = None, num_actions: int | None = None):  # fmt: skip
         self.T, self.N, self.device = T, N, device
-        self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim)
+        self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim, num_actions)
         self.data = {}
         for k, (shape, dt) in self.fields.items():
             shp = (T, N) + ((shape,) if isinstance(shape, int) else shape)

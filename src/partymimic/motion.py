@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import glob
 import os
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 import torch
 
 from . import terrain
-from .kinematics import Kinematics
-from .robot import MotionArrays, RobotSpec
 from .rotations import mat_to_6d, mm3, mv3, quat_slerp, quat_to_mat, so3_log, yaw_mat
+
+if TYPE_CHECKING:
+    from .kinematics import Kinematics
+    from .robot import MotionArrays, RobotSpec
 
 CONTROL_DT = 0.02
 BIN_FRAMES = 50  # 1 s bins for return-based reset sampling
@@ -76,6 +78,9 @@ class MotionLib:
             R = quat_to_mat(quat)
             v = _gradient(p, CONTROL_DT)
             qd = _gradient(j, CONTROL_DT)
+            if kin.complete_joints is not None:
+                # Interpolating the shafts independently breaks closed linkages.
+                j, qd = kin.complete_joints(j, qd)
             # angular velocity (world) by central differences of rotations
             w = torch.zeros_like(p)
             w[1:-1] = so3_log(R[2:] @ R[:-2].transpose(-1, -2)) / (2 * CONTROL_DT)
@@ -146,12 +151,14 @@ class MotionLib:
                     c[j] = x[m].mean(0)
         return torch.cdist(x, c).argmin(1)
 
-    @staticmethod
-    def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str) -> MotionLib:
-        files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
+    @classmethod
+    def from_dir(cls, path: str, robot: RobotSpec, kin: Kinematics, device: str) -> MotionLib:
+        files = [path] if os.path.isfile(path) else sorted(glob.glob(os.path.join(path, robot.motion_glob)))
+        if not files and robot.motion_glob == "*.pkl":
+            raise FileNotFoundError(f"No Mini3 GMR .pkl clips at {path}. Run tools/data/prepare_mini3.py first.")
         if not files:  # humanoid_s0 motion library: npz clips of world body states, pelvis first
-            return MotionLib(sorted(glob.glob(os.path.join(path, "*.npz"))), kin, device, load_npz)
-        return MotionLib(files, kin, device, robot.load_motion)
+            return cls(sorted(glob.glob(os.path.join(path, "*.npz"))), kin, device, load_npz)
+        return cls(files, kin, device, robot.load_motion)
 
     def set_ref_contact(self, feet: list[int], margin: float = 0.015, vmax: float = 0.5, q: float = 0.05) -> None:
         """Speed-branch reference foot contact (num_frames, len(feet)): height below the clip's own floor (the

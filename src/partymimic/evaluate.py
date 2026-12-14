@@ -21,7 +21,10 @@ import sys
 import time
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--robot", type=str, default="g1", help="robot package under partymimic/ (g1)")
+parser.add_argument("--robot", type=str, default=None, help="robot package, defaults to run metadata or g1")
+parser.add_argument("--device", default="cuda:0", help="device for simulation and inference, e.g. cpu or cuda:0")
+parser.add_argument("--command", type=float, nargs=3, metavar=("VX", "VY", "WZ"),
+                    help="Mini3 walk from rest for 5 s with constant vx, vy, wz in m/s, m/s, rad/s")
 parser.add_argument("--run_dir", type=str, required=True)
 parser.add_argument("--watch", action="store_true")
 parser.add_argument("--ckpt", type=str, default=None, help="evaluate one checkpoint")
@@ -46,8 +49,8 @@ import partymimic.networks as networks
 from partymimic.dr import XiLayout
 from partymimic.env import TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
-from partymimic.mdp import MAX_STEP_REWARD, MDP
-from partymimic.motion import MotionLib
+from partymimic.mdp import MAX_STEP_REWARD, MDP, RewardCfg, unflatten_state
+from partymimic.motion import CONTROL_DT, MotionLib
 from partymimic.networks import Policy, policy_kwargs
 from partymimic.robot import RobotSpec, get_robot
 import partymimic.grip as grip
@@ -79,21 +82,52 @@ def transfer_dr(target: RobotSpec, source: RobotSpec, parts: str = "all") -> Rob
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.manual_seed(args.seed)
-dev = "cuda:0"
-robot = get_robot(args.robot)
+dev = args.device
+_args_json = os.path.join(os.path.dirname(args.ckpt) if args.ckpt else args.run_dir, "args.json")
+if os.path.exists(_args_json):
+    with open(_args_json) as file:
+        _run_args = json.load(file)
+elif args.ckpt:
+    _run_args = torch.load(args.ckpt, map_location="cpu", weights_only=True)["args"]
+else:
+    _run_args = {}
+args.robot = args.robot or _run_args.get("robot", "g1")
+task = _run_args.get("task", "mimic")
+robot = get_robot(args.robot, task)
+mini3 = args.robot == "mini3"
+sim_type = TrackingSim
+if mini3:
+    from partymimic.mini3.actor import Mini3Policy
+    from partymimic.mini3.config import configure_robot
+    from partymimic.mini3.motions import GMR_JOINT_NAMES
+    from partymimic.mini3.tasks import Mini3Sim, make_mdp, planar_velocity, standing_trial
+
+    sim_type = Mini3Sim
+    robot = configure_robot(robot, _run_args)
+    args.motion_dir = args.motion_dir or _run_args.get("motion_dir")
+if args.command is not None and not (mini3 and task == "walk"):
+    parser.error("--command is only valid for a Mini3 walk checkpoint")
+if args.command is not None and (not args.ckpt or not np.isfinite(args.command).all()):
+    parser.error("--command requires --ckpt and three finite velocities")
 if args.dr_from:
     robot = transfer_dr(robot, robot if args.dr_from == "self" else get_robot(args.dr_from), args.dr_parts)
     print("pd_gain_scale on this robot:", robot.dr.pd_gain_scale)
 kin = Kinematics(robot, dev)
-motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
-_args_json = os.path.join(os.path.dirname(args.ckpt) if args.ckpt else args.run_dir, "args.json")
-_run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
+if args.command is not None:
+    motion = standing_trial(kin, dev)
+else:
+    motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
 motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies, _run_args.get("obs_err") or "none")
 terrain.enabled = bool(_run_args.get("terrain"))
 grip.enabled = bool(_run_args.get("grip"))  # --grip policies: hold flag 0 throughout (no holds)
 if terrain.enabled:
     print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
-mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
+if mini3:
+    mdp = make_mdp(kin, motion, robot, XiLayout(robot, dev), RewardCfg())
+    if args.command is not None:
+        mdp.commands[:] = torch.tensor(args.command, device=dev)
+else:
+    mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
 C = len(motion.names)
 N = C * args.repeats
 clip_of = torch.arange(N, device=dev) % C
@@ -104,10 +138,15 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     a_ = ck["args"]
     K, Hh = a_["goal_frames"], a_["hist"]
     assert a_.get("interface", "joint") == motion.interface, "checkpoint and the run's args.json differ in --interface"
-    networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
+    networks.AMP_DTYPE = torch.bfloat16 if dev.startswith("cuda") and a_.get("amp", "none") == "bf16" else None
     widths = lambda key, default: tuple(int(x) for x in a_.get(key, default).split(","))  # noqa: E731
-    pi = Policy(mdp.obs_dim, motion.goal_dim(K), robot.num_joints, hist=Hh, enc_hidden=widths("enc_hidden", "2048,1024,512,256"),
-                dec_hidden=widths("dec_hidden", "2048,1024,512,256"), **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
+    if mini3:
+        if a_["task"] != task or tuple(a_["control_names"]) != robot.control_names:
+            raise ValueError("Mini3 checkpoint task or motor order differs from the run configuration")
+        pi = Mini3Policy(task, GMR_JOINT_NAMES).to(dev)
+    else:
+        pi = Policy(mdp.obs_dim, motion.goal_dim(K), robot.num_joints, hist=Hh, enc_hidden=widths("enc_hidden", "2048,1024,512,256"),
+                    dec_hidden=widths("dec_hidden", "2048,1024,512,256"), **policy_kwargs(a_, robot)).to(dev)  # fmt: skip
     pi.load_state_dict(ck["pi"])
     pi.eval()
     ids = torch.arange(N, device=dev)
@@ -117,6 +156,14 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     clip_end = motion.clip_end[clip_of]
     ret = torch.zeros(N, device=dev)
     steps = torch.zeros(N, device=dev)
+    if mini3:
+        final_pose = torch.zeros(N, 2, device=dev)
+        velocity_error = torch.zeros(3, device=dev)
+        velocity_sum = torch.zeros_like(velocity_error)
+        get_up = task == "mimic" and motion.names == ["get_up_front"]
+        if get_up:
+            standing_steps = torch.zeros_like(steps)
+            standing_height = motion.root_p[clip_end, 2]
     hist = None
     traj = {"root_p": [], "root_quat": [], "q": [], "f": [], "alive": []}
     while not bool(env.done_eval.all()):
@@ -131,6 +178,18 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             traj["root_p"].append(S[0].cpu()), traj["root_quat"].append(mat_to_quat(S[1]).cpu())
             traj["q"].append(S[4].cpu()), traj["f"].append(env.f.cpu()), traj["alive"].append(alive.cpu())
         out = env.step(a)
+        if mini3:
+            next_state = unflatten_state(out["s1"])
+            pose = torch.stack((next_state[0][:, 2], next_state[1][:, 2, 2]), -1)
+            final_pose = torch.where(alive[:, None], pose, final_pose)
+            if get_up:
+                standing = ((pose[:, 0] - standing_height).abs() <= .05) & (pose[:, 1] >= .95)
+                standing_steps = torch.where(alive, (standing_steps + 1) * standing, standing_steps)
+            if task == "walk":
+                velocity = planar_velocity(next_state)
+                error = (velocity - mdp.commands[out["f"]]).abs()
+                velocity_error += torch.where(alive[:, None], error, 0.).sum(0)
+                velocity_sum += torch.where(alive[:, None], velocity, 0.).sum(0)
         ret += torch.where(alive, out["r"], 0.0)
         steps += alive.float()
         env.f = torch.minimum(env.f, clip_end - 1)  # finished clips keep stepping; keep f+1 in range
@@ -150,6 +209,24 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         "per_clip_progress": dict(zip(motion.names, (steps / (clip_len - 1).float()).clamp(max=1).view(args.repeats, C)
                                       .mean(0).round(decimals=3).tolist())),
     }
+    if mini3:
+        res["duration_s"] = steps.mean().item() * CONTROL_DT
+        res["final_height_m"] = final_pose[:, 0].mean().item()
+        res["final_upright_cos"] = final_pose[:, 1].mean().item()
+        if get_up:
+            # A completed clip can still be a crouch. Keep this stricter
+            # task diagnostic separate from the training termination.
+            standing_steps.masked_fill_(env.failed_eval, 0)
+            res["standing_at_end_rate"] = (standing_steps > 0).float().mean().item()
+            res["ending_stand_s"] = standing_steps.mean().item() * CONTROL_DT
+        if task == "walk":
+            if args.command is not None:
+                # No demonstration exists for this command. Its imitation score has no meaning.
+                for key in ("norm_return", "norm_return_framew", "per_clip"):
+                    del res[key]
+            count = steps.sum().clamp_min(1)
+            res.update(command=args.command, velocity_mae=(velocity_error / count).tolist(),
+                       mean_velocity=(velocity_sum / count).tolist())
     if record:
         np.savez_compressed(record, names=np.array(motion.names), **{k: torch.stack(v).numpy() for k, v in traj.items()},
                             ref_root_p=motion.root_p.cpu().numpy(), ref_root_R=motion.root_R.cpu().numpy(), ref_q=motion.q.cpu().numpy(),
@@ -158,14 +235,16 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
 
 
 sim_cfg = make_sim(robot)
-env = TrackingSim(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize=args.dr_from is not None)
+env = sim_type(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize=args.dr_from is not None)
+if mini3 and args.dr_from:
+    env.set_act_lag(*map(int, _run_args.get("act_lag", "0,2").split(",")))
 if args.ckpt:
     ck = torch.load(args.ckpt, map_location=dev)
     res = evaluate(env, ck, args.record)
     print(json.dumps({k: v for k, v in res.items() if not k.startswith("per_clip")}, indent=1))
     if args.out:
         json.dump(res, open(args.out, "w"), indent=1)
-    if args.record is None and (args.dr_from or args.repeats > 1):
+    if args.record is None and args.command is None and (args.dr_from or args.repeats > 1):
         tag = f"dr-{args.dr_from or 'none'}{'' if args.dr_parts == 'all' else '-' + args.dr_parts}_x{args.repeats}"
         json.dump(res, open(args.ckpt.replace(".pt", f"_eval_{tag}.json"), "w"), indent=1)
     sys.exit(0)

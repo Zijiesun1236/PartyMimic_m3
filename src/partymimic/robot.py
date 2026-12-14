@@ -23,12 +23,22 @@ MotionArrays = tuple[np.ndarray, np.ndarray, np.ndarray, float]
 
 
 @dataclass(frozen=True)
+class TrackingEnvCfg:
+    """Timing, episode and policy defaults for 50 Hz motion tracking."""
+
+    decimation: int = 4
+    action_lag: tuple[int, int] = (1, 4)
+    max_episode_steps: int = 500
+    history: int = 10
+
+
+@dataclass(frozen=True)
 class RobotSpec:
     name: str
     mjcf_path: str
     """Robot MJCF; the simulated entity and the torch FK are both built from it."""
     joint_names: tuple[str, ...]
-    """Actuated joints in motion-file / action order (must equal the MJCF joint order)."""
+    """All state coordinates in MJCF joint order, including any passive hinges."""
     tracked_bodies: tuple[str, ...]
     """Bodies in the tracking reward; the first one is the root (anchor) body."""
     default_joint_pos: dict[str, float]
@@ -51,10 +61,19 @@ class RobotSpec:
     """MuJoCo-Warp constraint / contact capacity per world."""
     mirror_sign: tuple[float, ...] | None = None
     """Sign of each joint under the left-right mirror (joint_names order); None: flip roll and yaw joints (G1 axes)."""
+    env: TrackingEnvCfg = field(default_factory=TrackingEnvCfg)
+    control_names: tuple[str, ...] = ()
+    """Actuated joints in action order. Empty means all joint_names in order."""
+    complete_joints: Callable | None = None
+    """Map resampled reference q and dq to all physical joints before FK."""
 
     @property
     def num_joints(self) -> int:
         return len(self.joint_names)
+
+    @property
+    def num_actions(self) -> int:
+        return len(self.control_names) or self.num_joints
 
     def default_joint_pos_list(self) -> list[float]:
         out = []
@@ -67,7 +86,7 @@ class RobotSpec:
         return out
 
     def action_scale_list(self) -> list[float]:
-        return [self.action_scale[n] for n in self.joint_names]
+        return [self.action_scale[n] for n in self.control_names or self.joint_names]
 
     @property
     def has_action_delay(self) -> bool:
@@ -76,6 +95,10 @@ class RobotSpec:
         return art is not None and any(act.delay_max_lag > 0 for act in art.actuators)
 
 
-def get_robot(name: str) -> RobotSpec:
+def get_robot(name: str, task: str = "mimic") -> RobotSpec:
     """Load ``partymimic.<name>.<name>_constants.SPEC``."""
+    if name == "mini3":
+        from .mini3.config import mini3_env
+
+        return mini3_env(task).robot()
     return importlib.import_module(f"partymimic.{name}.{name}_constants").SPEC

@@ -15,6 +15,9 @@ Results, videos, ablations and the recipe: [project page](https://roboparty.gith
 
 ## Train
 
+Mini3 Daisy Shell 用户请看 [Mini3 起身与速度指令行走](docs/mini3.md)。模型已放在
+`assets/mini3`，训练可直接读取 Mini3 GMR 的 `.pkl`，无需下载 G1 或 RP1 数据。
+
 Linux x86_64, an NVIDIA GPU with a CUDA 12.8 driver, and [uv](https://docs.astral.sh/uv/).
 
 ```bash
